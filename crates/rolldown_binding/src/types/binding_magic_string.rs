@@ -579,9 +579,10 @@ impl BindingMagicString<'_> {
   /// NOTE: Uses `HybridRegex` which tries `regex::Regex` first (orders of magnitude
   /// faster) and falls back to the ECMAScript engine (`regress`) when the pattern
   /// uses syntax or flags that `regex` cannot faithfully represent (e.g.
-  /// backreferences, lookarounds, `iu` word boundaries, JS-specific character
-  /// classes, or `y`/`v` flags). Sticky (`y`) flag always uses the ECMAScript path
-  /// since `regex` doesn't support it, and `lastIndex` is respected via `find_from`.
+  /// backreferences, lookarounds, JS-specific character classes, `y`/`v` flags,
+  /// or `iu` word boundaries on text containing `ſ`/`K`). Sticky (`y`) flag always
+  /// uses the ECMAScript path since `regex` doesn't support it, and `lastIndex` is
+  /// respected via `find_from`.
   fn regex_replace(&mut self, js_regex: &JsRegExp, replacement: &str) -> napi::Result<Option<u32>> {
     let global = js_regex.flags.contains('g');
     let flags_without_g: String = js_regex.flags.chars().filter(|&c| c != 'g').collect();
@@ -595,7 +596,7 @@ impl BindingMagicString<'_> {
 
     // Collect into Vec to release the borrow on `source` before mutating `self.inner`.
     #[expect(clippy::cast_possible_truncation)]
-    let overwrites: Vec<(u32, u32, String)> = match reg.as_optimized() {
+    let overwrites: Vec<(u32, u32, String)> = match reg.as_optimized_for(source) {
       Some(r) => {
         // The `regex` crate path is only used for non-sticky patterns
         // (`HybridRegex::with_flags` sends the `y` flag to the ECMAScript engine).

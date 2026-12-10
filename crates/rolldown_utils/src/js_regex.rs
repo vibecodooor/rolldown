@@ -1,13 +1,20 @@
-use std::{borrow::Cow, fmt, ops::Range};
+use std::{
+  borrow::Cow,
+  fmt,
+  ops::Range,
+  sync::{Arc, OnceLock},
+};
 
 use crate::concat_string;
 
 /// Uses `regex` for common JavaScript patterns (rewriting `\b`, `\B`, `\w`,
 /// `\W`, `\d`, `\D`, and non-`u` `i` `s`/`k` folding to ECMAScript semantics)
 /// and falls back to `regress` for unsupported syntax or flags — such as
-/// backreferences, lookaround assertions, `y`/`v` flags, `iu` word boundaries
-/// (`\b`/`\B`), and JS-specific character-class constructs (`[\b]`, `[]`/`[^]`,
-/// or shorthand ranges).
+/// backreferences, lookaround assertions, `y`/`v` flags, and JS-specific
+/// character-class constructs (`[\b]`, `[]`/`[^]`, or shorthand ranges).
+/// Patterns with `\b`/`\B` under active `iu` run on `regex` via `(?-u:\b)` and
+/// lazily fall back to `regress` only on inputs containing `ſ` (`U+017F`) or
+/// `K` (`U+212A`).
 #[derive(Clone)]
 pub struct HybridRegex {
   inner: HybridRegexInner,
@@ -17,18 +24,20 @@ pub struct HybridRegex {
 
 #[derive(Clone)]
 enum HybridRegexInner {
-  Optimized(regex::Regex),
-  /// `sticky` holds the `y` flag, which `regress` ignores. Only `matches` honors it.
-  Ecma {
-    regex: regress::Regex,
-    sticky: bool,
+  Optimized {
+    regex: regex::Regex,
+    /// Lazily compiled `regress` matcher for patterns with `\b`/`\B` under
+    /// active `iu`, invoked only when the text contains `ſ` or `K`.
+    iu_boundary_fallback: Option<Arc<OnceLock<Option<regress::Regex>>>>,
   },
+  /// `sticky` holds the `y` flag, which `regress` ignores. Only `matches` honors it.
+  Ecma { regex: regress::Regex, sticky: bool },
 }
 
 impl fmt::Debug for HybridRegex {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match &self.inner {
-      HybridRegexInner::Optimized(regex) => {
+      HybridRegexInner::Optimized { regex, .. } => {
         f.debug_tuple("Optimized").field(&regex.as_str()).finish()
       }
       // `regress::Regex`'s derived formatter walks its compiled instruction program. Apart from
@@ -85,7 +94,11 @@ impl HybridRegex {
 
   pub fn from_optimized(regex: regex::Regex) -> Self {
     let source = regex.as_str().into();
-    Self { inner: HybridRegexInner::Optimized(regex), source, flags: "".into() }
+    Self {
+      inner: HybridRegexInner::Optimized { regex, iu_boundary_fallback: None },
+      source,
+      flags: "".into(),
+    }
   }
 
   #[inline(never)]
@@ -105,11 +118,15 @@ impl HybridRegex {
     // them so that patterns such as Vite's `/…/dg` code filters use the `regex`
     // crate. `y`, `v` and unknown flags stay on `regress`.
     if let Some(engine_flags) = flags_for_regex_crate(flags)
-      && let Some(regex_pattern) = build_regex_crate_pattern(pattern, &engine_flags)
+      && let Some((regex_pattern, has_iu_boundary)) =
+        build_regex_crate_pattern(pattern, &engine_flags)
       && let Ok(reg) = regex::Regex::new(&regex_pattern)
     {
       return Ok(Self {
-        inner: HybridRegexInner::Optimized(reg),
+        inner: HybridRegexInner::Optimized {
+          regex: reg,
+          iu_boundary_fallback: has_iu_boundary.then(|| Arc::new(OnceLock::new())),
+        },
         source: pattern.into(),
         flags: flags.into(),
       });
@@ -123,15 +140,21 @@ impl HybridRegex {
     })
   }
 
-  pub fn as_optimized(&self) -> Option<&regex::Regex> {
+  /// Returns the optimized `regex::Regex` when it is exact for `text`, or `None`
+  /// when the caller must use [`Self::find_from`] (always for `Ecma`, or when an
+  /// `iu` `\b`/`\B` pattern runs on text containing `ſ` or `K`).
+  pub fn as_optimized_for(&self, text: &str) -> Option<&regex::Regex> {
+    if self.ecma_for(text).is_some() {
+      return None;
+    }
     match &self.inner {
-      HybridRegexInner::Optimized(regex) => Some(regex),
+      HybridRegexInner::Optimized { regex, .. } => Some(regex),
       HybridRegexInner::Ecma { .. } => None,
     }
   }
 
   /// Returns matches from the ECMAScript fallback, or `None` when this regex
-  /// uses the optimized engine.
+  /// uses the optimized engine for `text`.
   // Keep every call into regress behind an out-of-line boundary. Its public
   // matching entry points are inline and would otherwise copy the executor
   // into each crate using HybridRegex.
@@ -141,15 +164,12 @@ impl HybridRegex {
     text: &'text str,
     start: usize,
   ) -> Option<HybridMatches<'regex, 'text>> {
-    match &self.inner {
-      HybridRegexInner::Optimized(_) => None,
-      HybridRegexInner::Ecma { regex, .. } => Some(HybridMatches(regex.find_from(text, start))),
-    }
+    self.ecma_for(text).map(|(regex, _)| HybridMatches(regex.find_from(text, start)))
   }
 
   pub fn regex_pattern(&self) -> Option<&str> {
     match &self.inner {
-      HybridRegexInner::Optimized(regex) => Some(regex.as_str()),
+      HybridRegexInner::Optimized { regex, .. } => Some(regex.as_str()),
       HybridRegexInner::Ecma { .. } => None,
     }
   }
@@ -160,55 +180,88 @@ impl HybridRegex {
   }
 
   pub fn matches(&self, text: &str) -> bool {
+    if let Some((regex, sticky)) = self.ecma_for(text) {
+      return Self::matches_ecma(regex, sticky, text);
+    }
     match &self.inner {
-      HybridRegexInner::Optimized(regex) => regex.is_match(text),
-      HybridRegexInner::Ecma { .. } => self.matches_ecma(text),
+      HybridRegexInner::Optimized { regex, .. } => regex.is_match(text),
+      HybridRegexInner::Ecma { .. } => unreachable!(),
     }
   }
 
   pub fn replace<'a>(&self, haystack: &'a str, replacement: &str) -> Cow<'a, str> {
+    if let Some((regex, _)) = self.ecma_for(haystack) {
+      // `regress` uses regex-crate-style replacement tokens, not full
+      // `String.prototype.replace` semantics. Numbered captures match JS and
+      // are what Vite aliases rely on.
+      return Self::replace_ecma(regex, haystack, replacement);
+    }
     match &self.inner {
-      HybridRegexInner::Optimized(regex) => regex.replace(haystack, replacement),
-      HybridRegexInner::Ecma { .. } => {
-        // `regress` uses regex-crate-style replacement tokens, not full
-        // `String.prototype.replace` semantics. Numbered captures match JS and
-        // are what Vite aliases rely on.
-        self.replace_ecma(haystack, replacement)
-      }
+      HybridRegexInner::Optimized { regex, .. } => regex.replace(haystack, replacement),
+      HybridRegexInner::Ecma { .. } => unreachable!(),
     }
   }
 
   pub fn replace_all<'a>(&self, haystack: &'a str, replacement: &str) -> Cow<'a, str> {
+    if let Some((regex, _)) = self.ecma_for(haystack) {
+      return Self::replace_all_ecma(regex, haystack, replacement);
+    }
     match &self.inner {
-      HybridRegexInner::Optimized(regex) => regex.replace_all(haystack, replacement),
-      HybridRegexInner::Ecma { .. } => self.replace_all_ecma(haystack, replacement),
+      HybridRegexInner::Optimized { regex, .. } => regex.replace_all(haystack, replacement),
+      HybridRegexInner::Ecma { .. } => unreachable!(),
     }
   }
 
+  fn ecma_for(&self, text: &str) -> Option<(&regress::Regex, bool)> {
+    match &self.inner {
+      HybridRegexInner::Ecma { regex, sticky } => Some((regex, *sticky)),
+      HybridRegexInner::Optimized { iu_boundary_fallback: Some(cell), .. }
+        if contains_iu_word_non_ascii(text) =>
+      {
+        self.init_iu_boundary_fallback(cell).map(|r| (r, false))
+      }
+      HybridRegexInner::Optimized { .. } => None,
+    }
+  }
+
+  #[cold]
   #[inline(never)]
-  fn matches_ecma(&self, text: &str) -> bool {
-    let HybridRegexInner::Ecma { sticky, .. } = self.inner else { unreachable!() };
-    self
-      .find_from(text, 0)
-      .and_then(|mut matches| matches.next())
-      .is_some_and(|m| !sticky || m.range().start == 0)
+  fn init_iu_boundary_fallback<'a>(
+    &self,
+    cell: &'a OnceLock<Option<regress::Regex>>,
+  ) -> Option<&'a regress::Regex> {
+    cell
+      .get_or_init(|| {
+        let ecma_pattern = rewrite_ecma_pattern_for_regress(&self.source, &self.flags);
+        regress::Regex::with_flags(&ecma_pattern, self.flags.as_ref()).ok()
+      })
+      .as_ref()
   }
 
   #[inline(never)]
-  fn replace_ecma<'a>(&self, haystack: &'a str, replacement: &str) -> Cow<'a, str> {
-    let HybridRegexInner::Ecma { regex, .. } = &self.inner else { unreachable!() };
-    let Some(mut matches) = self.find_from(haystack, 0) else { unreachable!() };
-    if matches.next().is_none() {
+  fn matches_ecma(regex: &regress::Regex, sticky: bool, text: &str) -> bool {
+    regex.find_from(text, 0).next().is_some_and(|m| !sticky || m.range.start == 0)
+  }
+
+  #[inline(never)]
+  fn replace_ecma<'a>(
+    regex: &regress::Regex,
+    haystack: &'a str,
+    replacement: &str,
+  ) -> Cow<'a, str> {
+    if regex.find_from(haystack, 0).next().is_none() {
       return Cow::Borrowed(haystack);
     }
     Cow::Owned(regex.replace(haystack, replacement))
   }
 
   #[inline(never)]
-  fn replace_all_ecma<'a>(&self, haystack: &'a str, replacement: &str) -> Cow<'a, str> {
-    let HybridRegexInner::Ecma { regex, .. } = &self.inner else { unreachable!() };
-    let Some(mut matches) = self.find_from(haystack, 0) else { unreachable!() };
-    if matches.next().is_none() {
+  fn replace_all_ecma<'a>(
+    regex: &regress::Regex,
+    haystack: &'a str,
+    replacement: &str,
+  ) -> Cow<'a, str> {
+    if regex.find_from(haystack, 0).next().is_none() {
       return Cow::Borrowed(haystack);
     }
     Cow::Owned(regex.replace_all(haystack, replacement))
@@ -218,6 +271,20 @@ impl HybridRegex {
   fn uses_ecma(&self) -> bool {
     matches!(self.inner, HybridRegexInner::Ecma { .. })
   }
+
+  #[cfg(test)]
+  fn has_iu_boundary_fallback(&self) -> bool {
+    matches!(self.inner, HybridRegexInner::Optimized { iu_boundary_fallback: Some(_), .. })
+  }
+}
+
+/// Returns `true` if `text` contains `ſ` (`U+017F`, UTF-8 `[0xC5, 0xBF]`) or
+/// `K` (`U+212A`, UTF-8 `[0xE2, 0x84, 0xAA]`), the only non-ASCII characters
+/// where ECMAScript `iu` `\b`/`\B` differs from ASCII `(?-u:\b)`/`(?-u:\B)`.
+fn contains_iu_word_non_ascii(text: &str) -> bool {
+  let bytes = text.as_bytes();
+  memchr::memmem::find(bytes, "\u{017F}".as_bytes()).is_some()
+    || memchr::memmem::find(bytes, "\u{212A}".as_bytes()).is_some()
 }
 
 /// Flags to hand to the `regex` crate, or `None` when the ECMAScript engine
@@ -234,26 +301,18 @@ fn flags_for_regex_crate(flags: &str) -> Option<String> {
   Some(out)
 }
 
-/// Builds a `regex`-crate pattern with ECMAScript semantics for CRLF, the
-/// ASCII-only shorthands (`\b`, `\B`, `\w`, `\W`, `\d`, `\D`), and non-`u` `i`
-/// folding of `s`/`k`, or returns `None` to fall back to `regress`.
-///
-/// With `unicode-perl` enabled, `regex` makes `\b`, `\w`, and `\d` Unicode-aware.
-/// In JS: `\d`/`\D` are ASCII; `\w`/`\W` are ASCII except under active `iu`
-/// (which adds `ſ`/`K` and stays on `regex` wrapped in `(?-i:...)` so `regex`
-/// skips case-folding the negated set); `\b`/`\B` are ASCII except under active
-/// `iu` (which falls back to `regress`); and non-`u` `i` does not fold `s`/`k`
-/// onto `ſ`/`K`. Effective `i` is tracked per group for ES2025 modifiers.
-fn build_regex_crate_pattern(pattern: &str, engine_flags: &str) -> Option<String> {
+/// Builds `(regex_crate_pattern, has_iu_boundary)` with ECMAScript semantics
+/// for CRLF, `\b`/`\B`/`\w`/`\W`/`\d`/`\D`, and non-`u` `i` folding of `s`/`k`,
+/// or returns `None` to fall back directly to `regress`.
+fn build_regex_crate_pattern(pattern: &str, engine_flags: &str) -> Option<(String, bool)> {
   let has_u = engine_flags.contains('u');
   let mut current_i = engine_flags.contains('i');
 
-  // ECMAScript treats CRLF as a line break like LF (`(?R)`).
   if !pattern.contains('\\')
     && !pattern.contains('[')
     && (has_u || (!current_i && !pattern.contains("(?")))
   {
-    return Some(concat_string!("(?R", engine_flags, ")", pattern));
+    return Some((concat_string!("(?R", engine_flags, ")", pattern), false));
   }
 
   let mut i_stack = Vec::new();
@@ -263,8 +322,7 @@ fn build_regex_crate_pattern(pattern: &str, engine_flags: &str) -> Option<String
   out.push(')');
 
   let bytes = pattern.as_bytes();
-  let mut i = 0;
-  let mut last_copied = 0;
+  let (mut i, mut last_copied, mut has_iu_boundary) = (0, 0, false);
 
   while i < bytes.len() {
     match bytes[i] {
@@ -274,26 +332,27 @@ fn build_regex_crate_pattern(pattern: &str, engine_flags: &str) -> Option<String
         }
         let iu = has_u && current_i;
         let replacement = match bytes[i + 1] {
-          b'b' if !iu => Some(("(?-u:\\b)", 2)),
-          b'B' if !iu => Some(("(?-u:\\B)", 2)),
-          b'b' | b'B' => return None,
+          b'b' => {
+            has_iu_boundary |= iu;
+            Some(("(?-u:\\b)", 2))
+          }
+          b'B' => {
+            has_iu_boundary |= iu;
+            Some(("(?-u:\\B)", 2))
+          }
           b'w' => Some((
-            if iu {
-              "(?-i:[0-9A-Za-z_\\u{17F}\\u{212A}])"
-            } else if current_i {
-              "(?-i:[0-9A-Za-z_])"
-            } else {
-              "[0-9A-Za-z_]"
+            match (iu, current_i) {
+              (true, _) => "(?-i:[0-9A-Za-z_\\u{17F}\\u{212A}])",
+              (false, true) => "(?-i:[0-9A-Za-z_])",
+              (false, false) => "[0-9A-Za-z_]",
             },
             2,
           )),
           b'W' => Some((
-            if iu {
-              "(?-i:[^0-9A-Za-z_\\u{17F}\\u{212A}])"
-            } else if current_i {
-              "(?-i:[^0-9A-Za-z_])"
-            } else {
-              "[^0-9A-Za-z_]"
+            match (iu, current_i) {
+              (true, _) => "(?-i:[^0-9A-Za-z_\\u{17F}\\u{212A}])",
+              (false, true) => "(?-i:[^0-9A-Za-z_])",
+              (false, false) => "[^0-9A-Za-z_]",
             },
             2,
           )),
@@ -334,20 +393,19 @@ fn build_regex_crate_pattern(pattern: &str, engine_flags: &str) -> Option<String
   }
 
   out.push_str(&pattern[last_copied..]);
-  Some(out)
+  Some((out, has_iu_boundary))
 }
 
-fn hex_digit(b: u8) -> Option<u8> {
-  match b {
-    b'0'..=b'9' => Some(b - b'0'),
-    b'a'..=b'f' => Some(b - b'a' + 10),
-    b'A'..=b'F' => Some(b - b'A' + 10),
-    _ => None,
-  }
+fn next_char_end(s: &str, pos: usize) -> usize {
+  pos + s[pos..].chars().next().map_or(1, char::len_utf8)
 }
 
 fn parse_hex_byte(bytes: &[u8], pos: usize) -> Option<u8> {
-  Some((hex_digit(*bytes.get(pos)?)? << 4) | hex_digit(*bytes.get(pos + 1)?)?)
+  let pair = bytes.get(pos..pos + 2)?;
+  pair
+    .iter()
+    .all(u8::is_ascii_hexdigit)
+    .then(|| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
 }
 
 fn scan_braced(bytes: &[u8], pos: usize, pred: fn(&u8) -> bool) -> Option<usize> {
@@ -399,7 +457,7 @@ fn skip_escape(pattern: &str, pos: usize, in_class: bool) -> usize {
       pattern[pos + 3..].find('>').map_or(pos + 2, |rel| pos + 3 + rel + 1)
     }
     b'c' if bytes.get(pos + 2).is_some_and(u8::is_ascii_alphabetic) => pos + 3,
-    _ => pos + 1 + pattern[pos + 1..].chars().next().map_or(1, char::len_utf8),
+    _ => next_char_end(pattern, pos + 1),
   }
 }
 
@@ -453,14 +511,10 @@ fn step_group(
         saw_dash = true;
         j += 1;
       }
-      b':' => {
-        i_stack.push(*current_i);
-        if let Some(v) = i_override {
-          *current_i = v;
+      b':' | b')' if bytes[j] == b':' || saw_flag => {
+        if bytes[j] == b':' {
+          i_stack.push(*current_i);
         }
-        return Some(j + 1);
-      }
-      b')' if saw_flag => {
         if let Some(v) = i_override {
           *current_i = v;
         }
@@ -512,11 +566,7 @@ fn rewrite_ecma_pattern_for_regress<'a>(pattern: &'a str, flags: &str) -> Cow<'a
       b'[' => {
         let mut pos = i + 1 + usize::from(bytes.get(i + 1) == Some(&b'^'));
         let scan_atom = |p: usize| {
-          if bytes[p] == b'\\' {
-            skip_escape(pattern, p, true)
-          } else {
-            p + pattern[p..].chars().next().map_or(1, char::len_utf8)
-          }
+          if bytes[p] == b'\\' { skip_escape(pattern, p, true) } else { next_char_end(pattern, p) }
         };
         while pos < bytes.len() && bytes[pos] != b']' {
           let atom_start = pos;
@@ -567,10 +617,6 @@ impl ClassAtom {
   fn is_shorthand(self) -> bool {
     matches!(self, Self::Word | Self::NonWord | Self::Digit | Self::NonDigit)
   }
-}
-
-fn range_touches_s_or_k(lo: u8, hi: u8) -> bool {
-  b"KSks".iter().any(|&c| lo <= c && c <= hi)
 }
 
 /// Appends the opposite-case ASCII letter ranges for `lo..=hi` (plus `ſ`/`K`
@@ -647,16 +693,10 @@ fn parse_class_atom(pattern: &str, pos: usize, has_u: bool) -> Option<(ClassAtom
         Some((ClassAtom::Other, end))
       }
       c if c.is_ascii() && !c.is_ascii_alphanumeric() => Some((ClassAtom::Ascii(c), pos + 2)),
-      _ => {
-        let len = pattern[pos + 1..].chars().next().map_or(1, char::len_utf8);
-        Some((ClassAtom::Other, pos + 1 + len))
-      }
+      _ => Some((ClassAtom::Other, next_char_end(pattern, pos + 1))),
     },
     b if b.is_ascii() => Some((ClassAtom::Ascii(b), pos + 1)),
-    _ => {
-      let len = pattern[pos..].chars().next().map_or(1, char::len_utf8);
-      Some((ClassAtom::Other, pos + len))
-    }
+    _ => Some((ClassAtom::Other, next_char_end(pattern, pos))),
   }
 }
 
@@ -708,7 +748,7 @@ fn rewrite_char_class(
       if i_active {
         match (atom, rhs) {
           (ClassAtom::Ascii(lo), ClassAtom::Ascii(hi)) if lo <= hi => {
-            needs_no_icase |= non_u_i && range_touches_s_or_k(lo, hi);
+            needs_no_icase |= non_u_i && b"KSks".iter().any(|&c| lo <= c && c <= hi);
             push_folded_ascii_range(lo, hi, iu, out);
           }
           _ => all_ascii_foldable = false,
@@ -1145,7 +1185,8 @@ mod test {
       );
     }
 
-    // `iu` flags: `\w`/`\W` stay on `regex`; `\b` falls back to `regress` with `[\W]` fixed.
+    // `iu` flags: `\w`/`\W` and `\b`/`\B` stay on `regex`; `\b`/`\B` under active
+    // `iu` lazily falls back to `regress` only on inputs containing `ſ` or `K`.
     for flags in ["iu", "iug", "iud"] {
       check_cases(&[
         (r"\w", flags, false, &["\u{017f}", "\u{212a}"], &["é"]),
@@ -1153,15 +1194,35 @@ mod test {
         (r"[\w]", flags, false, &["\u{017f}", "\u{212a}"], &["é"]),
         (r"^[^\W_]+$", flags, false, &["desk", "\u{017f}", "\u{212a}"], &["_", "a_b", "é"]),
         (r"[\W_]", flags, false, &["_", "é"], &["s", "kit", "desk", "\u{017f}", "\u{212a}"]),
-        ("\\b\u{017f}", flags, true, &["\u{017f}a"], &["a\u{017f}"]),
-        (r"^\b[\W_]$", flags, true, &["_"], &["s", "k", "\u{017f}", "\u{212a}"]),
-        (r"^\b[^\W_]+\b$", flags, true, &["desk", "DESK", "\u{017f}\u{212a}"], &["_", "a_b", "é"]),
+        ("\\b\u{017f}", flags, false, &["\u{017f}a"], &["a\u{017f}"]),
+        ("\\b\u{212a}", flags, false, &["\u{212a}a"], &["a\u{212a}"]),
+        (r"^\b[\W_]$", flags, false, &["_"], &["s", "k", "\u{017f}", "\u{212a}"]),
+        (r"^\b[^\W_]+\b$", flags, false, &["desk", "DESK", "\u{017f}\u{212a}"], &["_", "a_b", "é"]),
         (r"\b[\b\W_]", flags, true, &["a\x08", "_"], &["s"]),
       ]);
       let bc = HybridRegex::with_flags(r"^\b[\W_]$", flags).unwrap();
+      assert!(bc.has_iu_boundary_fallback());
+      assert!(bc.as_optimized_for("_").is_some());
+      assert!(bc.as_optimized_for("’Ł語說¿ª").is_some());
+      assert!(bc.as_optimized_for("\u{017f}").is_none());
+      assert!(bc.as_optimized_for("’\u{017f}").is_none());
+      assert!(bc.as_optimized_for("Ł\u{212a}").is_none());
       assert_eq!(bc.source_and_flags(), (r"^\b[\W_]$", flags));
       HybridRegex::with_flags(r"\b[\W-a]", flags).unwrap_err();
     }
+
+    // Backtracking-hostile `iu` `\b` pattern stays linear-time on `regex` for normal inputs.
+    let pathological = HybridRegex::with_flags(r"\b(?:(?:a*){2})+x", "iu").unwrap();
+    assert!(pathological.as_optimized_for("abx").is_some());
+    assert!(!pathological.matches("abx"));
+    assert!(pathological.matches("ax"));
+    assert_eq!(pathological.replace("abx", "Y"), "abx");
+    assert_eq!(pathological.replace_all("ax", "Y"), "Y");
+
+    // `replace` / `replace_all` on `iu` `\b` honor `ſ`/`K` via lazy `regress` fallback.
+    let iu_b_rep = HybridRegex::with_flags(r"\b\w+\b", "iu").unwrap();
+    assert_eq!(iu_b_rep.replace("foo bar", "X"), "X bar");
+    assert_eq!(iu_b_rep.replace_all("\u{017f}a \u{212a}b", "X"), "X X");
   }
 
   #[test]
@@ -1181,13 +1242,26 @@ mod test {
       (r"(?-i:(?i:\w))", "iu", false, &["\u{017f}"], &[]),
       (r"(?m:\w)", "iu", false, &["\u{017f}"], &[]),
       (r"(?i-ms:\w)", "u", false, &["\u{017f}"], &[]),
-      // `\b` under active `iu` still falls back to `regress`.
-      ("(?-i:\\w+)\\b\u{017f}", "iu", true, &[], &["a\u{017f}"]),
-      ("(?-i:(?i:\\b\u{017f}))", "iu", true, &["\u{017f}a"], &[]),
-      ("(?m:\\b\u{017f})", "iu", true, &["\u{017f}a"], &[]),
-      ("(?i-ms:\\b\u{017f})", "u", true, &["\u{017f}a"], &[]),
-      (r"(?i:^\b[\W_]$)", "u", true, &["_"], &["s"]),
+      // `\b` under active `iu` stays on `regex` for normal text and falls back on `ſ`/`K`.
+      ("(?-i:\\w+)\\b\u{017f}", "iu", false, &[], &["a\u{017f}"]),
+      ("(?-i:(?i:\\b\u{017f}))", "iu", false, &["\u{017f}a"], &[]),
+      ("(?m:\\b\u{017f})", "iu", false, &["\u{017f}a"], &[]),
+      ("(?i-ms:\\b\u{017f})", "u", false, &["\u{017f}a"], &[]),
+      (r"(?i:^\b[\W_]$)", "u", false, &["_"], &["s", "\u{017f}"]),
     ]);
+    assert!(!HybridRegex::with_flags(r"(?-i:\bfoo\b)", "iu").unwrap().has_iu_boundary_fallback());
+    for (pat, flags) in [
+      ("(?-i:\\w+)\\b\u{017f}", "iu"),
+      ("(?-i:(?i:\\b\u{017f}))", "iu"),
+      ("(?m:\\b\u{017f})", "iu"),
+      ("(?i-ms:\\b\u{017f})", "u"),
+      (r"(?i:^\b[\W_]$)", "u"),
+    ] {
+      assert!(
+        HybridRegex::with_flags(pat, flags).unwrap().has_iu_boundary_fallback(),
+        "/{pat}/{flags}"
+      );
+    }
     HybridRegex::with_flags(r"(?i-i:\w)", "iu").unwrap_err();
   }
 

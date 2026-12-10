@@ -172,6 +172,10 @@ test('RolldownMagicString.replace shares ASCII shorthand semantics', () => {
   expect(new RolldownMagicString('x\u017ftyle').replace(/\bstyle\b/i, 'X').toString()).toBe(
     'x\u017ftyle',
   );
+  // `iu` `\b` uses linear-time `regex` on normal text and falls back to `regress` on `ſ`/`K`.
+  expect(new RolldownMagicString('abx').replace(/\b(?:(?:a*){2})+x/iu, 'Y').toString()).toBe('abx');
+  expect(new RolldownMagicString('\u017fa').replace(/\b\u017f/iu, 'X').toString()).toBe('Xa');
+  expect(new RolldownMagicString('a\u017f').replace(/\b\u017f/iu, 'X').toString()).toBe('a\u017f');
 });
 
 test('esmExternalRequirePlugin duplicate warning uses original regex source and ignores g/d in equality', async () => {
