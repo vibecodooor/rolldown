@@ -125,6 +125,12 @@ describe('hook filter regex matches JS semantics for ASCII shorthands (#12240)',
     expect(await transformFilterCalled(re, code)).toBe(expected);
   });
 
+  test('pathological \\b/iu hook filter stays linear-time on inputs containing long s or Kelvin sign', async () => {
+    const re = /\b(?:(?:a*){2})+x/iu;
+    expect(await transformFilterCalled(re, `${'a'.repeat(24)}\u017f`)).toBe(false);
+    expect(await transformFilterCalled(re, `${'a'.repeat(24)}\u212a`)).toBe(false);
+  });
+
   // RegExp modifiers (`(?-i:...)`) require Node 23+; construct dynamically so
   // loading this file does not fail with a parse error on Node 20 / 22.
   describe.skipIf(!supportsRegExpModifiers)('RegExp modifiers (Node 23+)', () => {
@@ -172,10 +178,26 @@ test('RolldownMagicString.replace shares ASCII shorthand semantics', () => {
   expect(new RolldownMagicString('x\u017ftyle').replace(/\bstyle\b/i, 'X').toString()).toBe(
     'x\u017ftyle',
   );
-  // `iu` `\b` uses linear-time `regex` on normal text and falls back to `regress` on `ſ`/`K`.
+  // `iu` `\b` stays linear-time on `regex` even when text contains `ſ`/`K`
+  // and preserves original `ſ`/`K` characters in captures and replacements.
   expect(new RolldownMagicString('abx').replace(/\b(?:(?:a*){2})+x/iu, 'Y').toString()).toBe('abx');
+  expect(
+    new RolldownMagicString(`${'a'.repeat(24)}\u017f`)
+      .replace(/\b(?:(?:a*){2})+x/iu, 'Y')
+      .toString(),
+  ).toBe(`${'a'.repeat(24)}\u017f`);
   expect(new RolldownMagicString('\u017fa').replace(/\b\u017f/iu, 'X').toString()).toBe('Xa');
   expect(new RolldownMagicString('a\u017f').replace(/\b\u017f/iu, 'X').toString()).toBe('a\u017f');
+  expect(
+    new RolldownMagicString('\u017fa \u212ab').replace(/\b(\w+)\b/giu, '[$1]').toString(),
+  ).toBe('[\u017fa] [\u212ab]');
+  expect(new RolldownMagicString('\u017fa \u212ab').replace(/\b(\w+)\b/iu, '[$1]').toString()).toBe(
+    '[\u017fa] \u212ab',
+  );
+  expect(new RolldownMagicString('\u017f\u212a').replace(/\B\u212a/iu, 'X').toString()).toBe(
+    '\u017fX',
+  );
+  expect(new RolldownMagicString(' \u212a').replace(/\B\u212a/iu, 'X').toString()).toBe(' \u212a');
 });
 
 test('esmExternalRequirePlugin duplicate warning uses original regex source and ignores g/d in equality', async () => {
