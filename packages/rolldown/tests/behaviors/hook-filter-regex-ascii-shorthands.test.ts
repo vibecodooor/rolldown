@@ -1,6 +1,16 @@
 import type { Plugin } from 'rolldown';
 import { rolldown, RolldownMagicString } from 'rolldown';
+import { esmExternalRequirePlugin } from 'rolldown/plugins';
 import { describe, expect, test } from 'vitest';
+
+const supportsRegExpModifiers = (() => {
+  try {
+    new RegExp('(?-i:a)', 'i');
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
 async function transformFilterCalled(re: RegExp, code: string): Promise<boolean> {
   let called = false;
@@ -70,25 +80,97 @@ describe('hook filter regex matches JS semantics for ASCII shorthands (#12240)',
     ['\\w/iu includes long s', /"\w"/iu, 'const x = "\u017f";', true],
     ['\\b/iu treats long s as word char', /\b\u017f/iu, 'const x = "\u017fa";', true],
     ['\\b/i without u treats long s as non-word char', /\b\u017f/i, 'const x = "\u017fa";', false],
-    ['scoped (?-i:\\w+) under iu skips long s', /"(?-i:\w+)"/iu, 'const x = "\u017f";', false],
+
+    // `\W` inside character classes under `iu` must not pull `s`/`k` into `\W`,
+    // both on the fast path and when `\b` sends the pattern to `regress`.
+    ['[^\\W_]+/iu matches ASCII words with s/k', /"[^\W_]+"/iu, 'const x = "desk";', true],
     [
-      'scoped (?-i:\\w+) under iu matches ASCII words',
-      /"(?-i:\w+)"/iu,
-      'const x = "abc_123";',
+      '[^\\W_]+/iu matches long s and Kelvin sign',
+      /"[^\W_]+"/iu,
+      'const x = "\u017f\u212a";',
       true,
     ],
+    ['[^\\W_]+/iu rejects underscore', /"[^\W_]+"/iu, 'const x = "_";', false],
+    ['[\\W_]/iu rejects s and kit', /"[\W_]"/iu, 'const x = "s"; const y = "kit";', false],
+    ['[\\W_]/iu matches underscore', /"[\W_]"/iu, 'const x = "_";', true],
+    ['\\b[\\W_]/iu rejects s', /"\b[\W_]"/iu, 'const x = "s";', false],
+    ['\\b[\\W_]/iu matches underscore', /"\b[\W_]"/iu, 'const x = "_";', true],
+    ['\\b[^\\W_]+\\b/iu matches desk', /"\b[^\W_]+\b"/iu, 'const x = "desk";', true],
+    ['\\b[^\\W_]+\\b/iu rejects underscore', /"\b[^\W_]+\b"/iu, 'const x = "_";', false],
+
+    // Non-`u` `i` literals, ASCII escapes, and pure-ASCII classes must not fold `s`/`k` onto `ſ`/`K`
+    ['\\bstyle\\b/i rejects long s', /\bstyle\b/i, 'const x = "x\u017ftyle";', false],
+    ['\\bstyle\\b/i matches Style', /\bstyle\b/i, 'const x = "Style";', true],
+    ['\\b[\\x73]tyle\\b/i rejects long s', /\b[\x73]tyle\b/i, 'const x = "x\u017ftyle";', false],
+    ['\\b[\\x73]tyle\\b/i matches Style', /\b[\x73]tyle\b/i, 'const x = "Style";', true],
     [
-      'shorthand after (?-i:...) closes still sees outer iu',
-      /"(?-i:\w+)\w"/iu,
-      'const x = "a\u017f";',
+      '\\b[\\u0073]tyle\\b/i rejects long s',
+      /\b[\u0073]tyle\b/i,
+      'const x = "x\u017ftyle";',
+      false,
+    ],
+    ['\\b[\\u0073]tyle\\b/i matches Style', /\b[\u0073]tyle\b/i, 'const x = "Style";', true],
+    ['\\bkey/i rejects Kelvin sign', /\bkey/i, 'const x = "a\u212aey";', false],
+    ['\\bkey/i matches Key', /\bkey/i, 'const x = "Key";', true],
+    [
+      '\\b[sk]ey/i rejects long s and Kelvin sign',
+      /\b[sk]ey/i,
+      'const x = "x\u017fey a\u212aey";',
+      false,
+    ],
+    [
+      'named capture (?<style>style)/i rejects long s',
+      /(?<style>style)/i,
+      'const x = "\u017ftyle";',
+      false,
+    ],
+    [
+      'named capture (?<style>style)/i matches Style',
+      /(?<style>style)/i,
+      'const x = "Style";',
       true,
     ],
+
     ['\\s stays Unicode-aware', /\s/, 'const\u00a0x=1;', true],
   ];
 
   test.each(cases)('%s', async (_label, re, code, expected) => {
     expect(re.test(code)).toBe(expected);
     expect(await transformFilterCalled(re, code)).toBe(expected);
+  });
+
+  // RegExp modifiers (`(?-i:...)`) require Node 23+; construct dynamically so
+  // loading this file does not fail with a parse error on Node 20 / 22.
+  describe.skipIf(!supportsRegExpModifiers)('RegExp modifiers (Node 23+)', () => {
+    const modifierCases: Array<[string, string, string, string, boolean]> = [
+      [
+        'scoped (?-i:\\w+) under iu skips long s',
+        '"(?-i:\\w+)"',
+        'iu',
+        'const x = "\u017f";',
+        false,
+      ],
+      [
+        'scoped (?-i:\\w+) under iu matches ASCII words',
+        '"(?-i:\\w+)"',
+        'iu',
+        'const x = "abc_123";',
+        true,
+      ],
+      [
+        'shorthand after (?-i:...) closes still sees outer iu',
+        '"(?-i:\\w+)\\w"',
+        'iu',
+        'const x = "a\u017f";',
+        true,
+      ],
+    ];
+
+    test.each(modifierCases)('%s', async (_label, source, flags, code, expected) => {
+      const re = new RegExp(source, flags);
+      expect(re.test(code)).toBe(expected);
+      expect(await transformFilterCalled(re, code)).toBe(expected);
+    });
   });
 });
 
@@ -101,4 +183,42 @@ test('RolldownMagicString.replace shares ASCII shorthand semantics', () => {
   );
   expect(new RolldownMagicString('éa').replace(/\Bé/, 'X').toString()).toBe('Xa');
   expect(new RolldownMagicString('aé').replace(/\Bé/, 'X').toString()).toBe('aé');
+  expect(new RolldownMagicString('x\u017ftyle').replace(/\bstyle\b/i, 'X').toString()).toBe(
+    'x\u017ftyle',
+  );
+});
+
+test('esmExternalRequirePlugin duplicate warning uses original regex source and ignores g/d in equality', async () => {
+  const logs: string[] = [];
+  const bundle = await rolldown({
+    input: 'entry',
+    external: [/\bfoo\w/, /\bbar\b/iu, /^node:fs$/, /^node:path$/, /^node:url$/],
+    plugins: [
+      {
+        name: 'virtual',
+        resolveId(id) {
+          if (id === 'entry') return id;
+        },
+        load(id) {
+          if (id === 'entry') return 'export const x = 1;';
+        },
+      },
+      esmExternalRequirePlugin({
+        external: [/\bfoo\w/, /\bbar\b/iu, /^node:fs$/g, /^node:path$/d, /^node:url$/i],
+      }),
+    ],
+    onLog(level, log) {
+      logs.push(`${level}:${log.message}`);
+    },
+  });
+  try {
+    await bundle.generate({});
+  } finally {
+    await bundle.close();
+  }
+  expect(logs).toHaveLength(1);
+  expect(logs[0]).toContain(
+    'Found 4 duplicate external: `/\\bfoo\\w/`, `/\\bbar\\b/iu`, `/^node:fs$/g`, `/^node:path$/d`.',
+  );
+  expect(logs[0]).not.toContain('/^node:url$/i');
 });

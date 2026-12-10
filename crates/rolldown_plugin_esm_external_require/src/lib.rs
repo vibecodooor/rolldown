@@ -39,10 +39,20 @@ impl Plugin for EsmExternalRequirePlugin {
   ) -> rolldown_plugin::HookNoopReturn {
     if let rolldown_common::IsExternal::StringOrRegex(ref option_externals) = args.options.external
     {
+      // `HybridRegex::matches` ignores `g` and `d`, so drop them from the
+      // comparison key while keeping the user's original flags in the warning.
+      fn normalize_flags_for_match(flags: &str) -> Cow<'_, str> {
+        if flags.contains(['g', 'd']) {
+          Cow::Owned(flags.chars().filter(|&c| !matches!(c, 'g' | 'd')).collect())
+        } else {
+          Cow::Borrowed(flags)
+        }
+      }
+
       #[derive(PartialEq, Eq, Hash)]
       enum StringOrRegexPattern<'a> {
         String(&'a str),
-        Regex(&'a str),
+        Regex(&'a str, Cow<'a, str>),
       }
 
       let mut externals = FxHashSet::with_capacity(option_externals.len());
@@ -52,26 +62,27 @@ impl Plugin for EsmExternalRequirePlugin {
             externals.insert(StringOrRegexPattern::String(s.as_str()));
           }
           StringOrRegex::Regex(r) => {
-            if let Some(pattern) = r.regex_pattern() {
-              externals.insert(StringOrRegexPattern::Regex(pattern));
-            }
+            let (source, flags) = r.source_and_flags();
+            externals.insert(StringOrRegexPattern::Regex(source, normalize_flags_for_match(flags)));
           }
         }
       }
 
-      let mut duplicates = Vec::with_capacity(self.external.len().min(option_externals.len()));
+      let mut duplicates: Vec<Cow<'_, str>> =
+        Vec::with_capacity(self.external.len().min(option_externals.len()));
       for plugin_external in &self.external {
         match plugin_external {
           StringOrRegex::String(s) => {
             if externals.contains(&StringOrRegexPattern::String(s)) {
-              duplicates.push(s.as_str());
+              duplicates.push(Cow::Borrowed(s.as_str()));
             }
           }
           StringOrRegex::Regex(r) => {
-            if let Some(pattern) = r.regex_pattern()
-              && externals.contains(&StringOrRegexPattern::Regex(pattern))
+            let (source, flags) = r.source_and_flags();
+            if externals
+              .contains(&StringOrRegexPattern::Regex(source, normalize_flags_for_match(flags)))
             {
-              duplicates.push(pattern);
+              duplicates.push(Cow::Owned(concat_string!("/", source, "/", flags)));
             }
           }
         }
