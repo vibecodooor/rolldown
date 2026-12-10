@@ -49,7 +49,7 @@ enum IuBoundaryFallback {
 enum TextEngine<'a> {
   Optimized(&'a regex::Regex),
   Mapped(&'a regex::Regex),
-  Ecma(&'a regress::Regex, bool),
+  Ecma(&'a regress::Regex),
 }
 
 impl fmt::Debug for HybridRegex {
@@ -217,7 +217,7 @@ impl HybridRegex {
   pub fn as_optimized_for(&self, text: &str) -> Option<&regex::Regex> {
     match self.engine_for(text) {
       TextEngine::Optimized(regex) => Some(regex),
-      TextEngine::Mapped(_) | TextEngine::Ecma(..) => None,
+      TextEngine::Mapped(_) | TextEngine::Ecma(_) => None,
     }
   }
 
@@ -236,7 +236,7 @@ impl HybridRegex {
     match self.engine_for(text) {
       TextEngine::Optimized(_) => None,
       TextEngine::Mapped(regex) => Some(HybridMatches(Self::find_from_mapped(regex, text, start))),
-      TextEngine::Ecma(regex, _) => {
+      TextEngine::Ecma(regex) => {
         Some(HybridMatches(HybridMatchesInner::Ecma(regex.find_from(text, start))))
       }
     }
@@ -255,10 +255,12 @@ impl HybridRegex {
   }
 
   pub fn matches(&self, text: &str) -> bool {
-    match self.engine_for(text) {
-      TextEngine::Optimized(regex) => regex.is_match(text),
-      TextEngine::Mapped(regex) => Self::matches_mapped(regex, text),
-      TextEngine::Ecma(regex, sticky) => Self::matches_ecma(regex, sticky, text),
+    match &self.inner {
+      HybridRegexInner::Ecma { regex, sticky } => Self::matches_ecma(regex, *sticky, text),
+      HybridRegexInner::Optimized { regex, iu_boundary: None } => regex.is_match(text),
+      HybridRegexInner::Optimized { regex, iu_boundary: Some(fallback) } => {
+        self.matches_iu_boundary(regex, fallback, text)
+      }
     }
   }
 
@@ -269,7 +271,7 @@ impl HybridRegex {
       // `regress` uses regex-crate-style replacement tokens, not full
       // `String.prototype.replace` semantics. Numbered captures match JS and
       // are what Vite aliases rely on.
-      TextEngine::Ecma(regex, _) => Self::replace_ecma(regex, haystack, replacement),
+      TextEngine::Ecma(regex) => Self::replace_ecma(regex, haystack, replacement),
     }
   }
 
@@ -277,13 +279,13 @@ impl HybridRegex {
     match self.engine_for(haystack) {
       TextEngine::Optimized(regex) => regex.replace_all(haystack, replacement),
       TextEngine::Mapped(regex) => Self::replace_mapped(regex, haystack, replacement, true),
-      TextEngine::Ecma(regex, _) => Self::replace_all_ecma(regex, haystack, replacement),
+      TextEngine::Ecma(regex) => Self::replace_all_ecma(regex, haystack, replacement),
     }
   }
 
   fn engine_for(&self, text: &str) -> TextEngine<'_> {
     match &self.inner {
-      HybridRegexInner::Ecma { regex, sticky } => TextEngine::Ecma(regex, *sticky),
+      HybridRegexInner::Ecma { regex, .. } => TextEngine::Ecma(regex),
       HybridRegexInner::Optimized { regex, iu_boundary: Some(fallback) }
         if contains_iu_word_non_ascii(text) =>
       {
@@ -291,7 +293,7 @@ impl HybridRegex {
           IuBoundaryFallback::Normalize => TextEngine::Mapped(regex),
           IuBoundaryFallback::Regress(cell) => self
             .init_iu_boundary_fallback(cell)
-            .map_or(TextEngine::Optimized(regex), |r| TextEngine::Ecma(r, false)),
+            .map_or(TextEngine::Optimized(regex), TextEngine::Ecma),
         }
       }
       HybridRegexInner::Optimized { regex, .. } => TextEngine::Optimized(regex),
@@ -312,10 +314,53 @@ impl HybridRegex {
       .as_ref()
   }
 
+  fn matches_iu_boundary(
+    &self,
+    regex: &regex::Regex,
+    fallback: &IuBoundaryFallback,
+    text: &str,
+  ) -> bool {
+    // Try an early match on a bounded prefix before scanning/normalizing the
+    // full input. Because `regex` has no lookaround assertions, a match that
+    // stays strictly before a prefix cut and has no `ſ`/`K` inside its span or
+    // immediate neighbors is guaranteed valid on the full normalized input.
+    let truncated = text.len() > EARLY_MATCH_PREFIX_BYTES;
+    let prefix =
+      if truncated { &text[..text.floor_char_boundary(EARLY_MATCH_PREFIX_BYTES)] } else { text };
+    let prefix_matched = match regex.find(prefix) {
+      Some(m) => {
+        if (!truncated || m.end() < prefix.len())
+          && !contains_iu_word_non_ascii(adjacent_slice(text, m.start(), m.end()))
+        {
+          return true;
+        }
+        true
+      }
+      None => false,
+    };
+
+    if !contains_iu_word_non_ascii(text) {
+      return if truncated { regex.is_match(text) } else { prefix_matched };
+    }
+    match fallback {
+      IuBoundaryFallback::Normalize => Self::matches_mapped(regex, text),
+      IuBoundaryFallback::Regress(cell) => match self.init_iu_boundary_fallback(cell) {
+        Some(ecma) => Self::matches_ecma(ecma, false, text),
+        None => {
+          if truncated {
+            regex.is_match(text)
+          } else {
+            prefix_matched
+          }
+        }
+      },
+    }
+  }
+
   #[cold]
   #[inline(never)]
   fn matches_mapped(regex: &regex::Regex, text: &str) -> bool {
-    let (mapped, _) = normalize_iu_word_chars(text);
+    let mapped = normalize_iu_word_chars(text, None);
     regex.is_match(&mapped)
   }
 
@@ -326,7 +371,8 @@ impl HybridRegex {
     text: &str,
     start: usize,
   ) -> HybridMatchesInner<'regex, 'text> {
-    let (mapped, offsets) = normalize_iu_word_chars(text);
+    let mut offsets = Vec::new();
+    let mapped = normalize_iu_word_chars(text, Some(&mut offsets));
     let pos = if start > text.len() {
       mapped.len() + 1
     } else {
@@ -352,7 +398,8 @@ impl HybridRegex {
     replacement: &str,
     all: bool,
   ) -> Cow<'a, str> {
-    let (mapped, offsets) = normalize_iu_word_chars(haystack);
+    let mut offsets = Vec::new();
+    let mapped = normalize_iu_word_chars(haystack, Some(&mut offsets));
     let mut out: Option<String> = None;
     let mut last_orig = 0;
 
@@ -443,8 +490,15 @@ impl HybridRegex {
   }
 }
 
+const EARLY_MATCH_PREFIX_BYTES: usize = 4096;
 const LONG_S: &[u8] = "\u{017F}".as_bytes();
 const KELVIN: &[u8] = "\u{212A}".as_bytes();
+
+fn adjacent_slice(text: &str, start: usize, end: usize) -> &str {
+  let check_start = text[..start].char_indices().next_back().map_or(0, |(idx, _)| idx);
+  let check_end = if end < text.len() { next_char_end(text, end) } else { text.len() };
+  &text[check_start..check_end]
+}
 
 /// Returns `true` if `text` contains `ſ` (`U+017F`, UTF-8 `[0xC5, 0xBF]`) or
 /// `K` (`U+212A`, UTF-8 `[0xE2, 0x84, 0xAA]`), the only non-ASCII characters
@@ -454,13 +508,12 @@ fn contains_iu_word_non_ascii(text: &str) -> bool {
   memchr::memmem::find(bytes, LONG_S).is_some() || memchr::memmem::find(bytes, KELVIN).is_some()
 }
 
-/// Replaces every `ſ` (`U+017F`) with `s` and `K` (`U+212A`) with `k`,
-/// returning `(mapped, offsets)` where each `(mapped_end, cum_extra)` maps
-/// UTF-8 byte offsets in `mapped` back to `text`.
-fn normalize_iu_word_chars(text: &str) -> (String, Vec<(usize, usize)>) {
+/// Replaces every `ſ` (`U+017F`) with `s` and `K` (`U+212A`) with `k`.
+/// When `offsets` is `Some`, appends `(mapped_end, cum_extra)` entries that map
+/// UTF-8 byte offsets in the returned string back to `text`.
+fn normalize_iu_word_chars(text: &str, mut offsets: Option<&mut Vec<(usize, usize)>>) -> String {
   let bytes = text.as_bytes();
   let mut mapped = String::with_capacity(text.len());
-  let mut offsets = Vec::new();
   let mut pos = 0;
   let mut cum_extra = 0;
   let s_finder = memchr::memmem::Finder::new(LONG_S);
@@ -477,8 +530,10 @@ fn normalize_iu_word_chars(text: &str) -> (String, Vec<(usize, usize)>) {
     mapped.push_str(&text[pos..hit]);
     let (repl, needle_len) = if is_s { ('s', LONG_S.len()) } else { ('k', KELVIN.len()) };
     mapped.push(repl);
-    cum_extra += needle_len - 1;
-    offsets.push((mapped.len(), cum_extra));
+    if let Some(offsets) = offsets.as_deref_mut() {
+      cum_extra += needle_len - 1;
+      offsets.push((mapped.len(), cum_extra));
+    }
     pos = hit + needle_len;
     if is_s {
       next_s = s_finder.find(&bytes[pos..]).map(|rel| pos + rel);
@@ -487,7 +542,7 @@ fn normalize_iu_word_chars(text: &str) -> (String, Vec<(usize, usize)>) {
     }
   }
   mapped.push_str(&text[pos..]);
-  (mapped, offsets)
+  mapped
 }
 
 fn map_offset(mapped_pos: usize, offsets: &[(usize, usize)]) -> usize {
@@ -1559,6 +1614,61 @@ mod test {
     assert_eq!(cap_matches[0].group(0), Some(2..5));
     assert_eq!(cap_matches[0].group(1), Some(2..5));
     assert_eq!(cap_matches[1].group(1), Some(6..9));
+  }
+
+  #[test]
+  fn iu_boundary_early_prefix_matches_and_controls() {
+    let glob = HybridRegex::with_flags(r"\bimport\.meta\.glob\b", "iu").unwrap();
+    let pad_5k = " ".repeat(5000);
+    // Early match with `ſ`/`K` after it (short and >4 KB)
+    assert!(glob.matches("import.meta.glob(\"*.js\"); // \u{017f}"));
+    assert!(glob.matches(&format!("import.meta.glob(\"*.js\"); // \u{017f}{pad_5k}")));
+    assert!(glob.matches(&format!("import.meta.glob(\"*.js\"); // \u{212a}{pad_5k}")));
+    // Match spanning across or appearing after the 4096-byte prefix cut
+    let span_cut = format!("{}import.meta.glob // \u{017f}", " ".repeat(4090));
+    assert!(glob.matches(&span_cut));
+    assert!(glob.matches(&format!("{pad_5k}import.meta.glob // \u{017f}")));
+    assert!(glob.matches(&format!("{pad_5k}import.meta.glob")));
+
+    // False-positive controls: `ſ`/`K` adjacent to or inside the unnormalized match
+    let word_foo = HybridRegex::with_flags(r"\bfoo\b", "iu").unwrap();
+    for bad in ["foo\u{017f}", "foo\u{212a}", "\u{017f}foo", "\u{212a}foo"] {
+      assert!(!word_foo.matches(bad), "short {bad:?}");
+      assert!(!word_foo.matches(&format!("{bad}{pad_5k}")), "long {bad:?}");
+    }
+    // False positive at start followed by a real match past the prefix cut
+    assert!(word_foo.matches(&format!("foo\u{017f}{pad_5k} foo ")));
+    // Boundary inside match and `\B` adjacent to `ſ`
+    let inner_b = HybridRegex::with_flags(r"a\b\u{017f}", "iu").unwrap();
+    assert!(!inner_b.matches("a\u{017f}"));
+    assert!(!inner_b.matches(&format!("a\u{017f}{pad_5k}")));
+    let non_b_s = HybridRegex::with_flags(r"\B\u{017f}", "iu").unwrap();
+    assert!(!non_b_s.matches(" \u{017f}"));
+    assert!(!non_b_s.matches(&format!(" \u{017f}{pad_5k}")));
+
+    // Prefix-truncation boundary controls right at 4096 bytes
+    let foo_b = HybridRegex::with_flags(r"foo\b", "iu").unwrap();
+    let foo_end = HybridRegex::with_flags(r"\bfoo$", "imu").unwrap();
+    let cut_ascii = format!("{}foobar", " ".repeat(4093));
+    let cut_with_s = format!("{}foobar // \u{017f}", " ".repeat(4093));
+    assert!(!foo_b.matches(&cut_ascii));
+    assert!(!foo_b.matches(&cut_with_s));
+    assert!(!foo_end.matches(&cut_ascii));
+    assert!(!foo_end.matches(&cut_with_s));
+    // Multi-byte `ſ` straddling or ending at byte 4096
+    assert!(!foo_b.matches(&format!("{}foo\u{017f}bar", " ".repeat(4092))));
+    assert!(!foo_b.matches(&format!("{}foo\u{017f}bar", " ".repeat(4091))));
+    // CRLF `\r\n` straddling byte 4096 (`a\r` ends at 4096, `\n` is at 4096)
+    let cr_end = HybridRegex::with_flags(r"\ba\r$", "imu").unwrap();
+    assert!(!cr_end.matches(&format!("{}a\r\n", " ".repeat(4094))));
+    assert!(!cr_end.matches(&format!("{}a\r\n\u{017f}", " ".repeat(4094))));
+
+    // Mixed-scope `Regress` fallback respects the same prefix/neighbor controls
+    let mixed = HybridRegex::with_flags(r"(?-i:s)\b", "iu").unwrap();
+    assert!(mixed.uses_iu_boundary_regress());
+    assert!(mixed.matches(&format!("s {pad_5k}\u{017f}")));
+    assert!(!mixed.matches(&format!("s\u{017f}{pad_5k}")));
+    assert!(!mixed.matches(&format!("{}sa\u{017f}", " ".repeat(4095))));
   }
 
   #[test]
